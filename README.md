@@ -1,352 +1,247 @@
-# 🤖 AI-Powered Tender Compliance Verification System
+# BidSure AI - Multi-Agent AI-Based Tender Compliance Auditing System
 
-> **Transform multi-hundred-page tender documents and scanned vendor certificates into a confidence-scored compliance matrix using OCR, deterministic rule matching, and LLM verification.**
+## 1. Project Overview
 
+**BidSure AI** is a Python and Streamlit application for automated procurement tender compliance auditing. It ingests tender PDFs, extracts mandatory vendor submission requirements, evaluates one or more vendor PDF bundles against those requirements using deterministic rules and local large language model (LLM) verification, and presents an auditable compliance matrix with page-level evidence in an interactive dashboard.
 
-This project demonstrates how production AI systems can automate document-intensive compliance workflows while remaining transparent about uncertainty.
-
-Instead of forcing every decision into a binary result, the system classifies each requirement as:
-
-- ✅ Satisfied
-- ❌ Missing
-- ⚠️ Requires Manual Review
-
-**Engineering Principle**
-
-> Production AI systems should know when they are uncertain instead of pretending to be correct.
-
----
-![Python](https://img.shields.io/badge/Python-3.11-blue)
-![Streamlit](https://img.shields.io/badge/Streamlit-App-red)
-![MongoDB](https://img.shields.io/badge/Database-MongoDB-green)
-![License](https://img.shields.io/badge/License-MIT-yellow)
----
-# 🎥 Demo
-
-![AI Tender Compliance Verification System Demo](images/demo.gif)
-
-> *Automated document extraction, OCR matching, and LLM verification in action.*
----
-# Why This Project?
-
-Most AI document-processing systems force every prediction into either
-"Found" or "Missing."
-
-That works until OCR quality is poor, document names vary, or evidence is
-ambiguous.
-
-This project intentionally avoids overconfident automation.
-
-Instead of hiding uncertainty, it exposes:
-
-- Confidence score
-- Supporting evidence
-- Source page
-- Human review recommendation
-
-This makes every compliance decision explainable and auditable.
----
-# ⭐ Project Highlights
-
-- ✅ Processes multi-hundred-page tender documents
-- ✅ OCR support for scanned PDFs
-- ✅ Local LLM verification using Ollama
-- ✅ Confidence-scored compliance decisions
-- ✅ Human-in-the-loop review workflow
-- ✅ Interactive compliance dashboard with page-level evidence
----
-# 📌 Problem
-
-Manual tender verification requires engineers to read hundreds of pages of tender documents and compare them against numerous vendor certificates.
-
-This process is repetitive, time-consuming, and prone to human error.
-
-The goal of this project is to automate requirement extraction and compliance verification while keeping humans involved whenever the available evidence is uncertain.
----
-# 💡 Solution
-
-The system automatically
-
-- Extracts tender requirements
-- Reads vendor PDFs
-- Uses OCR
-- Performs deterministic matching
-- Uses LLM verification
-- Produces a compliance matrix
-- Routes uncertain cases to manual review
----
-# 🧠 Engineering Decision
-
-Most AI systems always return a binary answer.
-
-This project intentionally avoids that.
-
-Instead, it combines
-
-- OCR confidence
-- Regex validation
-- Alias matching
-- Deterministic verification
-- LLM verification
-
-If evidence is incomplete or conflicting, the system returns
-
-⚠️ Requires Manual Review
-
-instead of making an unreliable automated decision.
-
+The system is designed as a **human-in-the-loop decision-support tool** rather than a replacement for statutory or human verification. Uncertain, unreadable, or contradictory items are routed to manual review rather than silently auto-accepted.
 
 ---
 
-🏗 System Architecture
+## 2. Problem Statement
+
+Reviewing public procurement tender submissions (such as GeM, IOCL, CPWD, NTPC, BHEL, ONGC, and HPCL bids) is time-consuming and error-prone:
+
+- **Mixed tender phrasing:** Mandatory submission checklists appear alongside informational formats, blank proformas, and post-award references.
+- **Document diversity and scan quality:** Vendors submit digital and scanned PDFs under varied titles and aliases.
+- **Substantive condition gaps:** Keyword presence alone cannot verify expired Bank Guarantees, mismatched legal entity names across certificates, or conflicting financial turnover figures.
+- **Security and privacy risks:** Uploaded vendor PDFs may contain sensitive identifiers (PAN, GSTIN, phone numbers, emails, bank account numbers) as well as untrusted text that must be sanitized before LLM inference and escaped before UI rendering.
+
+---
+
+## 3. Proposed Solution
+
+BidSure AI implements a **deterministic sequential five-agent workflow** coordinated by `ComplianceOrchestrator` (`agents/orchestrator.py`) over a shared in-memory `WorkflowState` (`agents/contracts.py`):
+
+1. **Two-pass tender requirement extraction:** Combines weighted page scoring, mandatory-phrase regex matching, 7-layer document alias normalization, and conditional Pass-2 LLM batch verification (`True` / `False` / `None`), with explicit human confirmation before uncertain candidates enter `required_doc_keys`.
+2. **Two-pass vendor document verification:** Combines deterministic regex/alias matching (`match_page_for_document()`) with grounded Pass-2 LLM verification (`verify_page_content()` / `check_document()`), OCR readability assessment, and verbatim snippet grounding (`_is_evidence_grounded()`).
+3. **Contradiction detection:** Validates Bank Guarantee expiry dates against extracted tender submission deadlines and checks cross-document legal entity name and financial turnover consistency.
+4. **Defense-in-depth safeguards:** Strips prompt-injection patterns, masks PII at presentation and persistence boundaries (`mask_pii_for_presentation()`), escapes UI HTML, and emits redacted structured JSON monitoring logs.
+
+---
+
+## 4. Key Features
+
+- **Upload-Driven Multi-Vendor Audit:** Upload one tender PDF and 1–10 vendor PDF bundles through `app.py` (no chat or free-form prompt interface).
+- **Digital PDF + OCR Fallback:** Extracts digital text via PyMuPDF (`fitz`) and falls back to 150 DPI grayscale/upscaled Tesseract OCR (`--oem 3 --psm 3`) when digital text is sparse (`< 50` chars) and visuals are present.
+- **67 Canonical Document Types & 7-Layer Normalization:** Normalizes aliases, acronyms, and learned synonyms (`agents/internal/document_aliases.py` and `alias_learner.py`).
+- **Human-in-the-Loop Manual Review:** Surfaces uncertain tender requirement candidates (`Requires Manual Review` with category, pages, confidence, and reason) for checkbox confirmation, and flags `unreadable` or contradictory vendor items in the compliance matrix.
+- **Contradiction & Validity Checks:**
+  - Bank Guarantee expiry comparison against extracted tender deadlines (routing missing/invalid/ambiguous dates or tenders with relative validity offsets to manual review).
+  - Cross-document legal entity name normalization and conflict detection.
+  - Same-financial-year turnover comparison (excluding non-comparable balance-sheet items such as Total Assets or Net Worth).
+- **Interactive Evidence Inspector:** AgGrid compliance matrix (`allow_unsafe_jscode=False`) paired with a `streamlit-pdf-viewer` pane that scrolls to the cited evidence page.
+- **PII Masking & Structured Telemetry:** Masks PAN, GSTIN, email, phone, and 9–18 digit bank account numbers before database persistence and UI rendering, and writes single-line JSON events via `bidsure.monitoring`.
+
+---
+
+## 5. Multi-Agent Architecture
+
+All five agents inherit from `BaseAgent` (`agents/base.py`), which records UTC timing, captures exceptions, emits structured monitoring events, and returns an `AgentResult` dataclass.
+
+| # | Agent | Module | Responsibility |
+|---|---|---|---|
+| 1 | `TenderAnalysisAgent` | `agents/tender_analysis_agent.py` | Extracts tender PDF pages (if not supplied), runs `extract_requirements()`, and extracts `tender_deadline` via `extract_tender_deadline()`. |
+| 2 | `RequirementValidationAgent` | `agents/requirement_validation_agent.py` | Filters `Rejected` entries, retains `manual_review_documents` separately, requires explicit `confirmed_manual_keys` before adding uncertain candidates to `required_doc_keys`, and deduplicates active keys. |
+| 3 | `VendorDocumentAgent` | `agents/vendor_document_agent.py` | Runs `process_vendor()` over one vendor folder against `required_doc_keys` and optional `tender_deadline`. |
+| 4 | `ComplianceAssessmentAgent` | `agents/compliance_assessment_agent.py` | Normalizes keys, masks PII in `evidence` and `reason` fields, formats matrix rows (`Given (P#)`, `⚠️ Unreadable`, `⚠️ Manual Review`, `❌ Missing`), and computes `present / total * 100`. |
+| 5 | `ReportingAgent` | `agents/reporting_agent.py` | Compiles `compiled_results`, `matrix_table_rows`, and MongoDB-ready `evaluation_payloads` with defensive PII masking and without performing direct DB writes. |
+
+---
+
+## 6. Technology Stack
+
+| Layer | Technology |
+|---|---|
+| Language | Python 3.11 |
+| Web UI | Streamlit (`streamlit==1.58.0`), `streamlit-aggrid==1.2.1.post2`, `streamlit-pdf-viewer==0.0.29` |
+| Local LLM Runtime | Ollama (`ollama==0.6.2`) at `http://127.0.0.1:11434`, model `gemma3:4b` (`format="json"`, `temperature=0`) |
+| PDF & OCR | PyMuPDF (`PyMuPDF==1.27.2.3`), `pytesseract==0.3.13`, `pillow==12.2.0`, Tesseract OCR |
+| Matching & Data | `RapidFuzz==3.14.5`, `pandas==3.0.1`, Python `re` / `unicodedata` |
+| Database | MongoDB Atlas (`pymongo==4.16.0`) |
+
+---
+
+## 7. Project Workflow
+
 ```text
-
-                Tender PDF
-                    │
-                    ▼
-      Requirement Extraction Engine
-                    │
-                    ▼
-          Required Documents List
-                    │
-                    ▼
-          Vendor PDF Processing
-                    │
-                    ▼
-          OCR (Tesseract/PaddleOCR)
-                    │
-                    ▼
-       Deterministic Rule Matching
-                    │
-                    ▼
-          LLM Verification (Ollama)
-                    │
-                    ▼
-          Confidence Scoring Engine
-                    │
-                    ▼
-        Compliance Matrix Dashboard
+Tender PDF Upload (app.py)
+  │
+  ▼
+ComplianceOrchestrator.run_tender_pipeline()
+  ├── TenderAnalysisAgent       ──► extract_pdf_pages() + extract_requirements() + extract_tender_deadline()
+  └── RequirementValidationAgent──► Verified keys -> required_doc_keys; uncertain -> manual_review_documents (awaiting UI confirmation)
+  │
+  ▼
+Vendor PDF Bundle Upload(s) (app.py)
+  │
+  ▼
+ComplianceOrchestrator.run_vendor_step()  [per vendor]
+  ├── VendorDocumentAgent       ──► process_vendor()
+  │                                   ├── Pass 1: match_page_for_document() + readability & BG expiry checks
+  │                                   ├── Pass 2: check_document() / verify_page_content() via Ollama gemma3:4b + _is_evidence_grounded()
+  │                                   └── Cross-doc: apply_cross_document_checks() (entity names & FY turnover)
+  ├── ComplianceAssessmentAgent ──► mask_pii_for_presentation() + matrix row & score calculation
+  └── ReportingAgent            ──► compiled_results + matrix_table_rows + evaluation_payloads
+  │
+  ▼
+MongoDB Atlas Persistence (database/mongodb.py) & AgGrid / PDF Viewer Dashboard (app.py)
 ```
+
 ---
-# ⚙ Core Capabilities
 
-## 📄 Tender Processing
+## 8. How to Install and Run
 
-- Extract mandatory tender requirements automatically
-- Identify required vendor compliance documents
-- Normalize document aliases and multi-word synonyms
+### Prerequisites
+- **Python 3.11**
+- **Tesseract OCR** installed (default configured path in `agents/internal/pdf_processing.py`: `C:\Program Files\Tesseract-OCR\tesseract.exe`)
+- **Ollama** running locally at `http://127.0.0.1:11434` with `gemma3:4b` pulled:
+  ```bash
+  ollama pull gemma3:4b
+  ```
+- **MongoDB Atlas** URI configured in `.streamlit/secrets.toml` (required at startup by `database/mongodb.py`).
 
-## 📑 Vendor Verification
-
-- OCR engine for scanned, low-quality, or multi-page PDFs
-- Precise evidence extraction with page-level mapping
-- Cross-document validation
-
-## 🤖 AI Verification
-
-- Deterministic rule matching for high precision
-- Local LLM (Ollama/Gemma) verification
-- Dynamic confidence scoring
-- Human-in-the-loop workflow routing
-
-## 📊 Dashboard & UX
-
-- Dynamic compliance matrix
-- PDF evidence viewer
-- Interactive technical datasheet extraction
----
-# ⚡Quick Start
+### Installation & Launch
 ```bash
-git clone https://github.com/mantukushali-cmyk/AI-Tender-Audit-System.git
-cd AI-Tender-Audit-System
-pip install -r requirements.txt
-streamlit run app.py
-```
-# 🚀 Detailed Installation
-
-## Clone the repository
-
-```bash
-git clone https://github.com/mantukushali-cmyk/AI-Tender-Audit-System.git
-cd AI-Tender-Audit-System
-```
-
-## Create a virtual environment
-
-```bash
+git clone https://github.com/Abhishek0ss/BidSure-MultiAgent.git
+cd BidSure-MultiAgent
 python -m venv venv
 ```
 
-## Activate the environment
+Activate the virtual environment:
+- **Windows (PowerShell):**
+  ```powershell
+  .\venv\Scripts\Activate.ps1
+  ```
+- **macOS / Linux:**
+  ```bash
+  source venv/bin/activate
+  ```
 
-### Windows
-
-```bash
-venv\Scripts\activate
-```
-
-### macOS/Linux
-
-```bash
-source venv/bin/activate
-```
-
-## Install dependencies
-
+Install dependencies and run the Streamlit app:
 ```bash
 pip install -r requirements.txt
-```
-
-## Run the application
-
-```bash
 streamlit run app.py
 ```
 
-Open your browser at:
+Open `http://localhost:8501` in your browser.
 
-```text
-http://localhost:8501
+---
+
+## 9. Configuration and Environment Variables
+
+Create `.streamlit/secrets.toml` locally (ignored by Git):
+
+```toml
+MONGO_URI = "mongodb+srv://<username>:<password>@<cluster-url>/?retryWrites=true&w=majority"
 ```
----
-# 🛠 Tech Stack
 
-| Category | Technologies |
-|----------|--------------|
-| Backend | Python, Streamlit |
-| AI & OCR | Ollama (Gemma), Tesseract OCR, PaddleOCR |
-| Data Processing | Pandas, PyMuPDF (fitz), Regex |
-| Database | MongoDB |
-| UI | AgGrid |
+Runtime defaults in source code:
+- **Ollama Host & Timeout:** `http://127.0.0.1:11434`, `timeout=300` (`agents/internal/ollama_client.py`).
+- **Ollama Model:** `gemma3:4b` (`agents/internal/ollama_client.py` and `agents/internal/evidence_verification.py`).
+- **MongoDB Database & Collections:** `tender_audit_db` with `tenders`, `vendors`, and `evaluation_results` (`database/mongodb.py`).
+- **Tesseract Binary Path:** `C:\Program Files\Tesseract-OCR\tesseract.exe` (`agents/internal/pdf_processing.py`).
+
 ---
 
-# 📊 System Workflow
+## 10. Project Structure
+
 ```text
-Tender PDF
-           │
-           ▼
- Requirement Extraction
-           │
-           ▼
-    Vendor Documents
-           │
-           ▼
-          OCR
-           │
-           ▼
-      Rule Matching
-           │
-           ▼
-    LLM Verification
-           │
-           ▼
-   Confidence Scoring
-           │
-           ▼
-   Compliance Matrix
-
-```
----
-# 📊 Sample Compliance Matrix
-
-| Requirement       | Status                     | Evidence        |
-|-------------------|----------------------------|-----------------|
-| PAN Card          | ✅ Satisfied               | Page 14         |
-| GST Certificate   | ✅ Satisfied              | Page 22          |
-| OEM Authorization | ❌ Missing                | Not Found        |
-| Warranty Letter   | ⚠️ Requires Manual Review | Confidence: 61%  |
----
-# 📁 Project Structure
-```text
-AI-Tender-Audit-System/
-│
-├── app.py
+BidSure-MultiAgent/
+├── app.py                                  # Streamlit UI, uploads, AgGrid dashboard & PDF viewer
+├── agents/
+│   ├── base.py                             # BaseAgent timing, error capture & structured logging
+│   ├── contracts.py                        # AgentResult & WorkflowState dataclasses
+│   ├── orchestrator.py                     # ComplianceOrchestrator sequential coordinator
+│   ├── tender_analysis_agent.py            # Agent 1: Tender ingestion & requirement extraction
+│   ├── requirement_validation_agent.py     # Agent 2: Validation & manual-review confirmation gate
+│   ├── vendor_document_agent.py            # Agent 3: Vendor bundle processing wrapper
+│   ├── compliance_assessment_agent.py      # Agent 4: Scoring, PII masking & review flagging
+│   ├── reporting_agent.py                  # Agent 5: Matrix & payload assembly
+│   └── internal/
+│       ├── alias_learner.py                # Learned alias store persistence (alias_store.json)
+│       ├── document_aliases.py             # 7-layer normalization & 67 canonical document types
+│       ├── document_keywords.py            # Per-document keyword dictionaries
+│       ├── document_matching.py            # Deterministic matcher & context guards
+│       ├── evidence_verification.py        # Readability, grounding, BG expiry, cross-doc & LLM checks
+│       ├── llm_verification.py             # Pass-2 tender batch LLM verification
+│       ├── monitoring.py                   # Structured JSON logging & PII masking
+│       ├── ollama_client.py                # Local Ollama client wrapper (gemma3:4b)
+│       ├── pdf_processing.py               # PyMuPDF text extraction + Tesseract OCR fallback
+│       ├── requirement_extraction.py       # Tender page windowing & confidence routing
+│       ├── rule_extraction.py              # Sentence splitting & mandatory-phrase matching
+│       ├── vendor_processing.py            # Two-pass vendor PDF evaluation loop
+│       └── ...                             # Technical specification extraction helpers
 ├── database/
-├── modules/
-│   ├── tender_extractor.py
-│   ├── vendor_processor.py
-│   ├── pdf_reader.py
-│   ├── document_matcher.py
-│   └── document_aliases.py
-├── uploads/
-├── requirements.txt
-└── README.md
+│   └── mongodb.py                          # MongoDB Atlas CRUD operations
+├── tests/                                  # Unit and regression test suite (unittest)
+├── requirements.txt                        # Pinned Python dependencies
+├── paper.md                                # Research paper draft
+├── BIDSURE_AI_COMPLETE_TECHNICAL_DOCUMENTATION.md
+└── .gitignore
 ```
----
 
-# 📷 Screenshots
-
-## Dashboard
-
-![Dashboard](images/dashboard.png)
-
+*(Note: Local `eval/`, `evaluation/`, `backups/`, `uploads/`, `venv/`, and `.streamlit/secrets.toml` are excluded from the public repository via `.gitignore`.)*
 
 ---
 
-## Upload Document
+## 11. Testing
 
-![Upload Document](images/upload.png)
+Run the offline unit and regression test suite (uses mocked LLM and mocked MongoDB; `test_live_ollama_optional.py` skips unless explicitly enabled):
 
----
+```bash
+python -m unittest discover -s tests
+```
 
-## 📄 Required Documents Extraction
+Run individual test modules, for example:
+```bash
+python -m unittest tests/test_document_verification.py tests/test_requirement_extraction.py tests/test_monitoring.py tests/test_streamlit_security.py -v
+```
 
-![Required Documents](images/required_documents.png)
-
----
-
-## Compliance Matrix
-
-![Compliance Dashboard](images/compliance_dashboard.png)
-
----
-
-## PDF Evidence Viewer
-
-![PDF Viewer](images/pdf_viewer.png)
-
----
-
-## Technical Datasheet Extraction
-
-![Technical Datasheet](images/technical_datasheet.png)
----
-
-# 📚 What I Learned
-Building this project taught me that reliable AI systems require far more than simply calling an LLM endpoint.
-
-The most challenging engineering problem was combining OCR extraction, deterministic validation rules, and AI reasoning while ensuring the system remained completely transparent about low-confidence or uncertain cases.
-
-Instead of always producing a forced binary answer, the system explicitly flags uncertain items and requests manual human review whenever available evidence falls below a reliable threshold.
-
-# 🚧 Future Enhancements
-- AI-driven multi-tender requirement comparison
-
-- Bounding-box evidence highlighting in PDF preview
-
-- One-click export to Excel & PDF compliance reports
-
-- Vendor historical analytics dashboard
-
-- Multi-tender batch processing
-
-- Advanced OCR performance & memory optimization
-
-# 📄 License
-Distributed under the MIT License. See LICENSE for details.
+Test modules in `tests/`:
+- `test_agent_contracts.py` — `AgentResult`, `WorkflowState`, and `ComplianceOrchestrator` contracts.
+- `test_compliance_assessment.py` — Score parity with unreadable/manual-review items.
+- `test_document_verification.py` — Bid Security vs. BSD, BG safeguards, BG expiry & Pass-2 `reference_date` propagation, GST vs. non-GST separation, cross-document entity/turnover consistency, and OCR readability.
+- `test_evidence_explainability.py` — Deterministic, LLM-assisted, and human-review explanation preservation.
+- `test_llm_safety.py` — Pass-2 fail-closed behavior and prompt-injection sanitization.
+- `test_monitoring.py` — JSON log redaction and `mask_pii_for_presentation()`.
+- `test_requirement_extraction.py` — Confidence boundaries (`39/40/64/65`), manual-review routing, and human confirmation gating.
+- `test_streamlit_security.py` — HTML escaping, confidence clamping, `AgGrid` JS safety, and manual-review UI confirmation (`AppTest`).
+- `test_live_ollama_optional.py` — Optional live Ollama smoke test.
 
 ---
 
-# 👨‍💻 Author
+## 12. Limitations
 
-**Mantu Kushali**
+- **Startup Database Dependency:** `database/mongodb.py` requires a reachable MongoDB Atlas URI at module import time and raises `RuntimeError` if unavailable; there is no offline fallback mode.
+- **Hardcoded Windows OCR Path:** `agents/internal/pdf_processing.py` sets `tesseract.exe` to `C:\Program Files\Tesseract-OCR\tesseract.exe`, requiring adjustment on Linux/macOS or custom Windows installs.
+- **No External Registry Authentication:** The system inspects document content and formatting patterns; it does not query live GST portals, ICAI UDIN registries, or bank payment APIs.
+- **Relative BG Validity Offsets:** When a tender specifies a relative BG validity period (e.g., *"45 days beyond bid submission"*), `extract_tender_deadline()` conservatively returns `None` and routes the BG to manual review rather than computing date offsets.
+- **Single-Page LLM Context:** Pass-2 vendor verification evaluates candidate pages individually rather than summarizing multi-page financial statements in one prompt.
 
-Backend AI Engineering • Document Intelligence • OCR • LLM Systems
+---
 
-🎓 B.Tech Computer Science & Engineering
+## 13. Future Scope
 
-📍 Adamas University
+- Optional offline/local-storage mode when MongoDB Atlas is not configured.
+- Cross-platform Tesseract path configuration via environment variable.
+- Offset-aware Bank Guarantee validity calculation and corrigendum deadline reconciliation.
+- Explicit submission-level `WRONG_DOCUMENT` distinction in `ComplianceAssessmentAgent`.
+- Optional integration with authorized external verification APIs (GSTN, UDIN, bank/SFMS).
 
-- GitHub: https://github.com/mantukushali-cmyk
-- LinkedIn: https://www.linkedin.com/in/mantu-kushali-2a8252299/
+---
 
+## 14. Contributors and License
+
+- **License:** Distributed under the **MIT License** (as declared in the repository metadata).
+- **Repository:** [https://github.com/Abhishek0ss/BidSure-MultiAgent.git](https://github.com/Abhishek0ss/BidSure-MultiAgent.git)

@@ -1,9 +1,42 @@
+# Python & environments
 __pycache__/
 *.pyc
+*.pyo
+*.pyd
 venv/
 .venv/
+.pytest_cache/
+
+# Uploads, temporary & cache files
 uploads/
 temp/
 output/
+*.log
+*.tmp
+.cache/
+
+# Secrets & credentials
 .env
+.env.*
+.streamlit/secrets.toml
+*.pem
+*.key
+
+# Databases & dumps
 *.db
+*.sqlite
+*.sqlite3
+*.dump
+dump/
+
+# Evaluation datasets, outputs & internal reports
+eval/
+evaluation/
+EVALUATION_REPORT.md
+*_REPORT.md
+PRIORITY_*.md
+
+# Backups
+backups/
+*.bak
+*.backup

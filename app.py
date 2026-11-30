@@ -2,16 +2,23 @@
 import time as tm
 
 
-from paddle import div
+#from paddle import div
 import streamlit as st
 import pandas as pd
+import html
 import os
+import re
 import json
 
-from modules.document_aliases import normalize_document_name
-from modules.vendor_processor import process_vendor
-from modules.pdf_reader import extract_pdf_pages
-from modules.tender_extractor import extract_requirements
+def _safe_path_component(name: str, fallback: str = "unnamed") -> str:
+    cleaned = os.path.basename(str(name or "").replace("\\", "/")).strip()
+    cleaned = re.sub(r"[^A-Za-z0-9._\- ]+", "_", cleaned)
+    if not cleaned or cleaned in {".", ".."}:
+        return fallback
+    return cleaned
+
+from agents.orchestrator import ComplianceOrchestrator
+from agents.internal.monitoring import mask_pii_for_presentation
 from streamlit_pdf_viewer import pdf_viewer
 
 from database.mongodb import (
@@ -418,6 +425,10 @@ if "active_doc_keys" not in st.session_state:
     st.session_state["active_doc_keys"] = []
 if "preview" not in st.session_state:
     st.session_state["preview"] = None
+if "workflow_state" not in st.session_state:
+    st.session_state["workflow_state"] = None
+
+orchestrator = ComplianceOrchestrator()
 st.markdown("<br>", unsafe_allow_html=True)
 
 col1, col2, col3, col4 = st.columns(4)
@@ -464,7 +475,8 @@ tender_file = st.file_uploader("Tender PDF", type=["pdf"])
 if tender_file:
     tender_folder = os.path.join("uploads", "tender")
     os.makedirs(tender_folder, exist_ok=True)
-    tender_path = os.path.join(tender_folder, tender_file.name)
+    safe_tender_name = _safe_path_component(tender_file.name, "tender.pdf")
+    tender_path = os.path.join(tender_folder, safe_tender_name)
 
     if st.session_state["processed_tender_name"] != tender_file.name:
         st.session_state["tender_extraction_done"] = False
@@ -474,6 +486,7 @@ if tender_file:
         st.session_state["matrix_table_rows"] = []
         st.session_state["active_doc_keys"] = []
         st.session_state["preview"] = None
+        st.session_state["workflow_state"] = None
 
     if not st.session_state["tender_extraction_done"]:
         with open(tender_path, "wb") as f:
@@ -489,9 +502,6 @@ if tender_file:
             </div>
             """, unsafe_allow_html=True)
 
-        # Extract full layout data. Let tender_extractor execute scoring heuristics.
-        pages = extract_pdf_pages(tender_path)
-        
         status = st.empty()
         progress = st.progress(0)
 
@@ -504,8 +514,10 @@ if tender_file:
         status.markdown("### 🤖 AI Extracting Requirements...")
         progress.progress(60)
 
-        # Actual extraction (logic unchanged)
-        requirements_json = extract_requirements(pages)
+        workflow_state = orchestrator.run_tender_pipeline(
+            tender_name=tender_file.name,
+            tender_path=tender_path,
+        )
 
         status.markdown("### ✅ AI Verification Completed")
         tm.sleep(0.5)
@@ -513,22 +525,10 @@ if tender_file:
         progress.empty()
         status.empty()
 
-        all_docs_dict = {}
-        if isinstance(requirements_json, dict):
-            # Parse documents according to our new data layout signature
-            for doc in requirements_json.get("required_documents", []):
-                doc_key = doc.get("key")
-                if not doc_key:
-                    continue
-                    
-                all_docs_dict[doc_key.lower()] = {
-                    "key": doc_key,
-                    "category": doc.get("category", "Other"),
-                    "confidence": doc.get("confidence_score", 100),
-                    "pages": doc.get("pages", [])
-                }   
-
-        required_documents = list(all_docs_dict.values())
+        required_documents = list(
+            workflow_state.tender_requirements.get("required_documents", [])
+        )
+        st.session_state["workflow_state"] = workflow_state
         st.session_state["required_documents"] = required_documents
         st.session_state["tender_extraction_done"] = True
 
@@ -539,6 +539,18 @@ if tender_file:
 
     st.subheader("📄 Required Documents")
 
+    wf_state = st.session_state.get("workflow_state")
+    tender_reqs = (
+        wf_state.tender_requirements
+        if wf_state is not None and isinstance(getattr(wf_state, "tender_requirements", None), dict)
+        else {}
+    )
+    raw_cand_by_key = {
+        str(c.get("key", "")).lower(): c
+        for c in tender_reqs.get("raw_candidates", [])
+        if isinstance(c, dict) and c.get("key")
+    }
+
     if st.session_state["required_documents"]:
 
         pill_html = ""
@@ -548,7 +560,39 @@ if tender_file:
         for i, doc in enumerate(st.session_state["required_documents"]):
 
             confidence = doc.get("confidence", 0)
+            try:
+                safe_conf = max(0, min(100, int(float(confidence))))
+            except (TypeError, ValueError):
+                safe_conf = 0
             pages = ", ".join(map(str, doc.get("pages", [])))
+            safe_doc_key = html.escape(str(doc.get("key", "")), quote=True)
+            safe_category = html.escape(str(doc.get("category", "Other")), quote=True)
+            safe_pages = html.escape(pages if pages else "-", quote=True)
+
+            raw_cand = raw_cand_by_key.get(str(doc.get("key", "")).lower())
+            explain_html = ""
+            if isinstance(raw_cand, dict):
+                cand_status = str(raw_cand.get("status") or "Verified")
+                llm_ver = raw_cand.get("llm_verified")
+                if cand_status == "Requires Manual Review":
+                    t_method = "Human review required"
+                    t_reason = "Pass-2 LLM verification was indeterminate or failed; manual review required."
+                    badge_color = "#FBBF24"
+                elif llm_ver is True:
+                    t_method = "LLM-assisted"
+                    t_reason = "Deterministic extraction confirmed by Pass-2 LLM verification."
+                    badge_color = "#34D399"
+                else:
+                    t_method = "Deterministic"
+                    t_reason = "Matched deterministic extraction rules above auto-accept threshold."
+                    badge_color = "#34D399"
+                explain_html = (
+                    f"<div class='doc-pages' style='color:#D1D5DB;'>"
+                    f"Status: <strong style='color:{badge_color};'>{html.escape(cand_status, quote=True)}</strong>"
+                    f" | Method: <span style='color:#93C5FD;'>{html.escape(t_method, quote=True)}</span>"
+                    f"<br>{html.escape(t_reason, quote=True)}"
+                    f"</div>"
+                )
 
             with cols[i % 3]:
 
@@ -556,28 +600,30 @@ if tender_file:
                 <div class="doc-card">
 
                 <div class="doc-title">
-                📄 {doc['key']}
+                📄 {safe_doc_key}
                 </div>
 
                 <div class="doc-category">
-                {doc.get('category','Other')}
+                {safe_category}
                 </div>
 
                 <div class="progress-bar">
                     <div class="progress-fill"
-                        style="width:{confidence}%;">
+                        style="width:{safe_conf}%;">
                     </div>
                 </div>
 
                 <br>
 
-                <b>{confidence}% Confidence</b>
+                <b>{safe_conf}% Confidence</b>
 
                 <div class="doc-pages">
 
-                Pages: {pages if pages else "-"}
+                Pages: {safe_pages}
 
                 </div>
+
+                {explain_html}
 
                 </div>
                 """, unsafe_allow_html=True)
@@ -595,9 +641,93 @@ if tender_file:
         </div>
         """, unsafe_allow_html=True)
 
-# -----------------------------
-# Vendor Upload Section
-# -----------------------------
+    manual_review_tender_docs = [
+        m for m in tender_reqs.get("manual_review_documents", []) if isinstance(m, dict) and m.get("key")
+    ]
+    if manual_review_tender_docs:
+        st.markdown("#### ⚠️ Tender Candidates Requiring Manual Review")
+        confirmed_keys_lower = {str(k).lower() for k in tender_reqs.get("required_doc_keys", [])}
+        selected_confirm_keys = []
+        for idx, mr in enumerate(manual_review_tender_docs):
+            mr_key = str(mr.get("key", ""))
+            safe_mr_key = html.escape(mr_key, quote=True)
+            safe_mr_cat = html.escape(str(mr.get("category", "Other")), quote=True)
+            mr_pages = ", ".join(map(str, mr.get("pages", []))) or "-"
+            try:
+                safe_mr_conf = max(0, min(100, int(float(mr.get("confidence_score", 0)))))
+            except (TypeError, ValueError):
+                safe_mr_conf = 0
+            mr_reason = str(
+                mr.get("review_reason")
+                or (
+                    "Pass-2 LLM returned False despite mandatory/alias cues; human confirmation required."
+                    if mr.get("llm_verified") is False
+                    else "Pass-2 LLM verification was indeterminate or failed; manual review required."
+                )
+            )
+            st.markdown(
+                f"<div style='color:#D1D5DB; font-size:14px; margin:6px 0;'>"
+                f"<strong>{safe_mr_key}</strong> ({safe_mr_cat}) — Status: <span style='color:#FBBF24;'>Requires Manual Review</span>"
+                f" | Method: <span style='color:#93C5FD;'>Human review required</span>"
+                f" | Confidence: {safe_mr_conf}% | Pages: {html.escape(mr_pages, quote=True)}"
+                f"<br>Reason: {html.escape(mr_reason, quote=True)}"
+                f"</div>",
+                unsafe_allow_html=True,
+            )
+            if st.checkbox(
+                f"Confirm '{mr_key}' as required document",
+                value=(mr_key.lower() in confirmed_keys_lower),
+                key=f"confirm_mr_req_{idx}_{mr_key}",
+            ):
+                selected_confirm_keys.append(mr_key)
+
+        if st.button("✅ Confirm Selected Requirements", key="btn_confirm_manual_reqs"):
+            raw_cands = tender_reqs.get("raw_candidates", [])
+            v_res = orchestrator._validation_agent.run(
+                {
+                    "tender_name": tender_file.name,
+                    "requirements_json": {"required_documents": raw_cands},
+                    "confirmed_manual_keys": selected_confirm_keys,
+                }
+            )
+            updated_reqs = dict(v_res.output)
+            if tender_reqs.get("tender_deadline") is not None:
+                updated_reqs["tender_deadline"] = tender_reqs.get("tender_deadline")
+            wf_state.tender_requirements = updated_reqs
+            st.session_state["required_documents"] = list(updated_reqs.get("required_documents", []))
+            save_tender(
+                tender_name=tender_file.name,
+                requirements={"required_documents": st.session_state["required_documents"]},
+            )
+            st.rerun()
+
+    rejected_tender_docs = [
+        r for r in tender_reqs.get("rejected_documents", []) if isinstance(r, dict)
+    ]
+    if rejected_tender_docs:
+        st.markdown("#### 🚫 Rejected Tender Candidates")
+        for rej in rejected_tender_docs:
+            safe_rej_key = html.escape(str(rej.get("key", "")), quote=True)
+            rej_pages = ", ".join(map(str, rej.get("pages", []))) or "-"
+            try:
+                safe_rej_conf = max(0, min(100, int(float(rej.get("confidence_score", 0)))))
+            except (TypeError, ValueError):
+                safe_rej_conf = 0
+            rej_reason = str(
+                rej.get("review_reason")
+                or "Candidate was deterministically established as informational, sample/format, or post-award."
+            )
+            st.markdown(
+                f"<div style='color:#D1D5DB; font-size:14px; margin:4px 0;'>"
+                f"<strong>{safe_rej_key}</strong> — Status: <span style='color:#F87171;'>Rejected</span>"
+                f" | Method: <span style='color:#93C5FD;'>Deterministic</span>"
+                f" | Confidence: {safe_rej_conf}% | Pages: {html.escape(rej_pages, quote=True)}"
+                f" | Reason: {html.escape(rej_reason, quote=True)}"
+                f"</div>",
+                unsafe_allow_html=True,
+            )
+
+
 st.write("---")
 st.subheader("👥 Vendor Document Upload")
 
@@ -661,94 +791,71 @@ if st.button("🚀 Run Bulk Compliance Audit", type="primary"):
         """, unsafe_allow_html=True)
     else:
         required_documents = st.session_state.get("required_documents", [])
-        
+        workflow_state = st.session_state.get("workflow_state")
+
         if not required_documents:
             st.error("Tender requirements missing. Please re-upload or check your tender file extraction.")
+        elif workflow_state is None or workflow_state.tender_id != tender_file.name:
+            st.error("Tender workflow state missing or mismatched. Please re-upload the tender PDF.")
         else:
-            table_rows = []
-            compiled_results = {}
-            required_doc_keys = [doc["key"] for doc in required_documents]
-
-            for vendor in vendors_data:
-                current_name = vendor["name"]
-                current_files = vendor["files"]
-                
-                vendor_folder = os.path.join("uploads", "vendors", current_name)
-                os.makedirs(vendor_folder, exist_ok=True)
-
-                for file in current_files:
-                    save_path = os.path.join(vendor_folder, file.name)
-                    with open(save_path, "wb") as f:
-                        f.write(file.getbuffer())
-
-                save_vendor(
-                    vendor_name=current_name,
+            try:
+                orchestrator.prepare_vendor_audit(
                     tender_name=tender_file.name,
-                    pdf_path=vendor_folder
+                    state=workflow_state,
                 )
 
-                with st.spinner(f"Analyzing {len(current_files)} files for {current_name}..."):
-                    result = process_vendor(vendor_folder, required_doc_keys)
+                for vendor in vendors_data:
+                    current_name = vendor["name"]
+                    current_files = vendor["files"]
 
-                # Normalize all extracted document names
-                normalized_result = {}
+                    safe_vendor_name = _safe_path_component(current_name, "vendor")
+                    vendor_folder = os.path.join("uploads", "vendors", safe_vendor_name)
+                    os.makedirs(vendor_folder, exist_ok=True)
 
-                for k, v in result.items():
-                    std = normalize_document_name(k)
-                    if std:
-                        normalized_result[std] = v
-                    else:
-                        normalized_result[k] = v
+                    for file in current_files:
+                        safe_file_name = _safe_path_component(file.name, "document.pdf")
+                        save_path = os.path.join(vendor_folder, safe_file_name)
+                        with open(save_path, "wb") as f:
+                            f.write(file.getbuffer())
 
-                result = normalized_result
+                    save_vendor(
+                        vendor_name=current_name,
+                        tender_name=tender_file.name,
+                        pdf_path=vendor_folder
+                    )
 
-                # Debug
-                print(f"\n===== {current_name} =====")
-                print("Result Keys:")
-                for k in result.keys():
-                    print(k)
+                    with st.spinner(f"Analyzing {len(current_files)} files for {current_name}..."):
+                        eval_payload = orchestrator.run_vendor_step(
+                            vendor_name=current_name,
+                            vendor_folder=vendor_folder,
+                            state=workflow_state,
+                        )
 
-                compiled_results[current_name] = result
+                    result = eval_payload["document_results"]
 
-                vendor_row = {
-                    "Vendor": current_name
-                }
+                    # Debug
+                    print(f"\n===== {current_name} =====")
+                    print("Result Keys:")
+                    for k in result.keys():
+                        print(k)
 
-                # Safe evaluation rendering
-                for doc_key in required_doc_keys:
-                    info = result.get(doc_key)
+                    save_evaluation_result(
+                        vendor_name=eval_payload["vendor_name"],
+                        tender_name=eval_payload["tender_name"],
+                        status=eval_payload["status"],
+                        score=eval_payload["score"],
+                        document_results=eval_payload["document_results"]
+                    )
 
-                    if info and info.get("status") in ["Present", "verified"]:
-                        page_num = info.get('page', 1)
-                        vendor_row[doc_key] = f"Given (P{page_num})"
-                    elif info and info.get("status") == "unreadable":
-                        vendor_row[doc_key] = "⚠️ Unreadable"
-                    else:
-                        vendor_row[doc_key] = "❌ Missing"
-
-                total = len(required_doc_keys)
-                present = sum(
-                    1 for info in result.values()
-                    if info.get("status") in ["Present", "verified"]
-                )
-                score = round((present / total) * 100, 2) if total > 0 else 0
-
-                vendor_row["Compliance Score"] = f"{score}%"
-                table_rows.append(vendor_row)
-
-                save_evaluation_result(
-                    vendor_name=current_name,
-                    tender_name=tender_file.name,
-                    status="Completed",
-                    score=score,
-                    document_results=result
-                )
-            
-            st.session_state["last_results"] = compiled_results
-            st.session_state["matrix_table_rows"] = table_rows
-            st.session_state["active_doc_keys"] = required_doc_keys
-            st.session_state["preview"] = None  
-            st.balloons()
+                report_output = workflow_state.agent_results["ReportingAgent"]["output"]
+                st.session_state["last_results"] = report_output["compiled_results"]
+                st.session_state["matrix_table_rows"] = report_output["matrix_table_rows"]
+                st.session_state["active_doc_keys"] = report_output["active_doc_keys"]
+                st.session_state["preview"] = report_output["initial_preview"]
+                #st.balloons()
+                st.success("✅ Compliance audit completed successfully.")
+            except ValueError as state_err:
+                st.error(str(state_err))
 vendor_count = len(st.session_state["matrix_table_rows"])
 doc_count = len(st.session_state["active_doc_keys"])
 
@@ -795,7 +902,6 @@ with c3:
 # -----------------------------
 
 from st_aggrid import AgGrid, GridOptionsBuilder
-import pandas as pd
 
 
 if st.session_state["matrix_table_rows"]:
@@ -862,21 +968,16 @@ if st.session_state["matrix_table_rows"]:
         gridOptions=gb.build(),
         height=550,
         fit_columns_on_grid_load=False,
-        allow_unsafe_jscode=True,
+        allow_unsafe_jscode=False,
         theme="streamlit"
     )
-    # -----------------------------
-    # Row Selection Preview
-    # -----------------------------
+
     selected = grid.get("selected_rows")
 
-    # FIX: Use .empty to check if a DataFrame has rows instead of "if selected:"
     if selected is not None and not selected.empty:
-        # Convert the first selected row into a dictionary or Series to get the Vendor name Safely
         first_row = selected.iloc[0]
         st.session_state["selected_vendor"] = first_row["Vendor"]
     
-    # Process the active selected vendor if one exists in state
     if "selected_vendor" in st.session_state and st.session_state["selected_vendor"]:
         selected_vendor = st.session_state["selected_vendor"]
 
@@ -890,18 +991,64 @@ if st.session_state["matrix_table_rows"]:
             if not info.get("page"):
                 continue
 
+            safe_doc = html.escape(str(doc), quote=True)
+            safe_page = html.escape(str(info['page']), quote=True)
+            safe_file = html.escape(str(info.get('file') or '-'), quote=True)
+            doc_status_raw = str(info.get("status") or "").strip()
+            doc_status = doc_status_raw.lower()
+            default_method = (
+                "Human review required"
+                if doc_status in ("unreadable", "requires manual review", "requires_review", "manual_review")
+                else "Deterministic"
+            )
+            decision_method = str(info.get("decision_method") or default_method)
+            reason_text = mask_pii_for_presentation(str(info.get("reason") or "").strip())
+            conf_val = info.get("confidence_percentage")
+            manual_flag = bool(
+                info.get("manual_review_required")
+                or doc_status in ("unreadable", "requires manual review", "requires_review", "manual_review")
+            )
+
+            meta_parts = [
+                f"Page <strong style='color:#FFFFFF;'>{safe_page}</strong>",
+                f"File: <span style='color:#E5E7EB;'>{safe_file}</span>",
+                f"Method: <span style='color:#93C5FD;'>{html.escape(decision_method, quote=True)}</span>",
+            ]
+            if conf_val is not None:
+                try:
+                    safe_doc_conf = max(0, min(100, int(float(conf_val))))
+                    meta_parts.append(f"Confidence: <span style='color:#E5E7EB;'>{safe_doc_conf}%</span>")
+                except (TypeError, ValueError):
+                    pass
+            if manual_flag:
+                meta_parts.append("<span style='color:#FBBF24; font-weight:600;'>Manual Review Required</span>")
+
+            reason_html = (
+                f"<div style='color:#D1D5DB; font-size:13px; margin-top:4px;'>Reason: {html.escape(reason_text, quote=True)}</div>"
+                if reason_text
+                else ""
+            )
+
             c1, c2, c3 = st.columns([5, 1, 1])
             with c1:
                 st.markdown(f"""
                     <div style="color: #FFFFFF; font-size: 16px; margin-bottom: 4px;">
-                        📄 <strong style="color: #60A5FA;">{doc}</strong>
+                        📄 <strong style="color: #60A5FA;">{safe_doc}</strong>
                     </div>
                     <div style="color: #9CA3AF; font-size: 14px;">
-                        Page <span style="color: #FFFFFF; font-weight: bold;">{info['page']}</span>
+                        {" &nbsp;|&nbsp; ".join(meta_parts)}
                     </div>
+                    {reason_html}
                     """, unsafe_allow_html=True)
             with c2:
-                st.success("Found")
+                if doc_status in ("present", "verified"):
+                    st.success("Found")
+                elif doc_status == "unreadable":
+                    st.warning("Unreadable")
+                elif doc_status in ("requires manual review", "requires_review", "manual_review"):
+                    st.warning("Requires Manual Review")
+                else:
+                    st.error("Missing")
             with c3:
                 if st.button("🔍 Open", key=f"btn_open_{selected_vendor}_{doc}"):
                     st.session_state["preview"] = {
@@ -911,6 +1058,27 @@ if st.session_state["matrix_table_rows"]:
                         "page": info["page"]
                     }
                     st.rerun()
+
+        missing_docs = [
+            (doc, info)
+            for doc, info in vendor_data.items()
+            if isinstance(info, dict) and not info.get("page")
+        ]
+        if missing_docs:
+            st.markdown("#### 📋 Missing / Unmatched Document Explanations")
+            for doc, info in missing_docs:
+                safe_doc = html.escape(str(doc), quote=True)
+                status_label = str(info.get("status") or "Missing")
+                method_label = str(info.get("decision_method") or "Deterministic")
+                reason_label = mask_pii_for_presentation(str(info.get("reason") or "No matching evidence found in uploaded vendor PDFs."))
+                st.markdown(
+                    f"<div style='color:#D1D5DB; font-size:14px; margin:4px 0;'>"
+                    f"<strong>{safe_doc}</strong> — Status: <span style='color:#F87171;'>{html.escape(status_label, quote=True)}</span>"
+                    f" | Method: <span style='color:#93C5FD;'>{html.escape(method_label, quote=True)}</span>"
+                    f" | Reason: {html.escape(reason_label, quote=True)}"
+                    f"</div>",
+                    unsafe_allow_html=True,
+                )
 
 # -----------------------------
 # Dynamic Session State File Inspector Viewport
@@ -925,19 +1093,26 @@ if st.session_state.get("preview") is not None:
     st.write("---")
     st.subheader(f"🔍 Document Target Evidence Viewport: {target_doc}")
     
-    resolved_pdf_path = os.path.join("uploads", "vendors", target_vendor, target_file)
+    resolved_pdf_path = os.path.join(
+        "uploads",
+        "vendors",
+        _safe_path_component(target_vendor, "vendor"),
+        _safe_path_component(target_file, "document.pdf"),
+    )
     
     col1, col2 = st.columns([1, 3])
     with col1:
+        safe_target_vendor = html.escape(str(target_vendor), quote=True)
+        safe_target_file = html.escape(str(target_file), quote=True)
         # FIX: Explicit white and bright blue styling for column 1 metrics
         st.markdown(f"""
         <div style="margin-bottom: 15px;">
             <div style="color: #9CA3AF; font-size: 14px; font-weight: 500;">Selected Vendor</div>
-            <div style="color: #FFFFFF; font-size: 24px; font-weight: 700; margin-top: 2px;">{target_vendor}</div>
+            <div style="color: #FFFFFF; font-size: 24px; font-weight: 700; margin-top: 2px;">{safe_target_vendor}</div>
         </div>
         <div style="margin-bottom: 15px;">
             <div style="color: #9CA3AF; font-size: 14px; font-weight: 500;">Target Document Source</div>
-            <div style="color: #60A5FA; font-size: 16px; font-weight: 600; word-break: break-all; margin-top: 2px;">{target_file}</div>
+            <div style="color: #60A5FA; font-size: 16px; font-weight: 600; word-break: break-all; margin-top: 2px;">{safe_target_file}</div>
         </div>
         <div style="margin-bottom: 20px;">
             <div style="color: #9CA3AF; font-size: 14px; font-weight: 500;">Verified Target Page</div>
@@ -946,8 +1121,16 @@ if st.session_state.get("preview") is not None:
         """, unsafe_allow_html=True)
         
         info = st.session_state["last_results"][target_vendor][target_doc]
-        if "snippet" in info:
-            st.warning(f"📌 **Target Evidence on Page {target_page}:**\n\n\"{info['snippet']}\"")
+        info_status = str(info.get("status") or "Unknown")
+        info_method = str(info.get("decision_method") or ("Human review required" if info_status.lower() == "unreadable" else "Deterministic"))
+        info_reason = mask_pii_for_presentation(str(info.get("reason") or "").strip())
+        info_conf = info.get("confidence_percentage")
+        conf_line = f"\n\n**Confidence:** {int(float(info_conf))}%" if isinstance(info_conf, (int, float)) else ""
+        reason_line = f"\n\n**Reason:** {info_reason}" if info_reason else ""
+        st.info(f"**Status:** {info_status} | **Method:** {info_method}{conf_line}{reason_line}")
+        snippet = mask_pii_for_presentation(info.get("snippet") or info.get("evidence"))
+        if snippet:
+            st.warning(f"📌 **Target Evidence on Page {target_page}:**\n\n\"{snippet}\"")
         
         if st.button("❌ Close Preview", key="btn_close_preview"):
             st.session_state["preview"] = None
